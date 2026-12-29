@@ -1,0 +1,175 @@
+name: Build Kurgan Android ARM64 NEON
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kurgan-android-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NDK_VERSION: 29.0.14206865
+  ANDROID_API: 24
+
+jobs:
+  host-tests:
+    name: Native Linux regression tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source and embedded network
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Verify embedded NNUE
+        shell: bash
+        run: |
+          set -euo pipefail
+          NET=src/net.knnue
+          EXPECTED_SIZE=$((32 * 768 * 512 * 2 + 512 * 2 + 8 * 2 * 512 * 2 + 8 * 2))
+          if [[ ! -s "$NET" ]]; then
+            echo "::error::Required embedded network is missing: $NET"
+            exit 1
+          fi
+          ACTUAL_SIZE=$(stat -c '%s' "$NET")
+          if [[ "$ACTUAL_SIZE" -ne "$EXPECTED_SIZE" ]]; then
+            echo "::error::Wrong NNUE size: expected $EXPECTED_SIZE bytes, got $ACTUAL_SIZE"
+            exit 1
+          fi
+          sha256sum "$NET"
+
+      - name: Build and run upstream regression suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_SHA::7}"
+          make -j"$(nproc)" VERSION="$VERSION" MODE=release TIER=baseline \
+            CXX=g++ CXXFLAGS="-march=x86-64"
+          make -o kurgan VERSION="$VERSION" test
+
+  android-arm64:
+    name: Android ARM64 NEON API 24
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source and embedded network
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Install Android NDK
+        shell: bash
+        run: sdkmanager "ndk;${NDK_VERSION}"
+
+      - name: Verify embedded NNUE
+        shell: bash
+        run: |
+          set -euo pipefail
+          NET=src/net.knnue
+          EXPECTED_SIZE=$((32 * 768 * 512 * 2 + 512 * 2 + 8 * 2 * 512 * 2 + 8 * 2))
+          if [[ ! -s "$NET" ]]; then
+            echo "::error::Required embedded network is missing: $NET"
+            echo "The workflow expects the repository's original src/net.knnue; it does not download or generate a replacement."
+            exit 1
+          fi
+          ACTUAL_SIZE=$(stat -c '%s' "$NET")
+          if [[ "$ACTUAL_SIZE" -ne "$EXPECTED_SIZE" ]]; then
+            echo "::error::Wrong NNUE size: expected $EXPECTED_SIZE bytes, got $ACTUAL_SIZE"
+            exit 1
+          fi
+          sha256sum "$NET"
+
+      - name: Build Android ARM64 NEON executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CXX="$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang++"
+          test -x "$CXX"
+
+          make -j"$(nproc)" \
+            VERSION="${GITHUB_SHA::7}" \
+            MODE=release \
+            TIER=baseline \
+            CXX="$CXX" \
+            CXXFLAGS="-march=armv8-a+simd -mtune=cortex-a53 -static-libstdc++" \
+            LDFLAGS="-pthread -Wl,-z,max-page-size=16384"
+
+          cp kurgan kurgan-android-arm64-neon-api24
+          chmod 755 kurgan-android-arm64-neon-api24
+
+      - name: Verify Android ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$TOOLCHAIN/llvm-readelf"
+          OBJDUMP="$TOOLCHAIN/llvm-objdump"
+          BIN=kurgan-android-arm64-neon-api24
+
+          "$READELF" -h "$BIN" | grep -Eq 'Class:[[:space:]]+ELF64'
+          "$READELF" -h "$BIN" | grep -Eq 'Machine:[[:space:]]+AArch64'
+          "$READELF" -h "$BIN" | grep -Eq 'Type:[[:space:]]+DYN'
+          "$READELF" -lW "$BIN" | grep -Fq '/system/bin/linker64'
+
+          while read -r ALIGN; do
+            VALUE=$((ALIGN))
+            if (( VALUE < 0x4000 )); then
+              echo "::error::ELF LOAD segment is not 16 KiB aligned: $ALIGN"
+              exit 1
+            fi
+          done < <("$READELF" -lW "$BIN" | awk '$1 == "LOAD" { print $NF }')
+
+          if "$READELF" -d "$BIN" | grep -Fq 'libc++_shared.so'; then
+            echo "::error::Unexpected dependency on libc++_shared.so"
+            exit 1
+          fi
+
+          if "$OBJDUMP" -d "$BIN" | grep -Eiq '[[:space:]](sdot|udot)[[:space:]]'; then
+            echo "::error::DotProd instruction found in the baseline ARM64 build"
+            exit 1
+          fi
+
+          file "$BIN"
+          "$READELF" -lW "$BIN"
+          sha256sum "$BIN"
+
+      - name: Package Android executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package
+          cp kurgan-android-arm64-neon-api24 package/
+          cat > package/README.txt <<'EOF'
+          Kurgan Android ARM64 NEON API 24
+
+          UCI executable: kurgan-android-arm64-neon-api24
+          ABI: arm64-v8a (AArch64)
+          Minimum Android API: 24
+          Instruction set: ARMv8-A Advanced SIMD (NEON), baseline; no DotProd requirement
+          NNUE: embedded from the repository's src/net.knnue
+
+          Select the executable as an external UCI engine in your Android chess GUI.
+          EOF
+          (cd package && sha256sum kurgan-android-arm64-neon-api24 > SHA256SUMS.txt)
+          (cd package && zip -9 -q ../kurgan-android-arm64-neon-api24.zip *)
+          sha256sum kurgan-android-arm64-neon-api24.zip
+
+      - name: Upload Android ARM64 artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: kurgan-android-arm64-neon-api24
+          path: kurgan-android-arm64-neon-api24.zip
+          if-no-files-found: error
+          retention-days: 30
