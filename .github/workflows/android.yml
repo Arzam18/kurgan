@@ -118,10 +118,16 @@ jobs:
           OBJDUMP="$TOOLCHAIN/llvm-objdump"
           BIN=kurgan-android-arm64-neon-api24
 
-          "$READELF" -h "$BIN" | grep -Eq 'Class:[[:space:]]+ELF64'
-          "$READELF" -h "$BIN" | grep -Eq 'Machine:[[:space:]]+AArch64'
-          "$READELF" -h "$BIN" | grep -Eq 'Type:[[:space:]]+DYN'
-          "$READELF" -lW "$BIN" | grep -Fq '/system/bin/linker64'
+          # Capture full outputs before matching to avoid pipefail/SIGPIPE
+          # failures when grep -q exits before the ELF tool finishes writing.
+          ELF_HEADER=$("$READELF" -h "$BIN")
+          PROGRAM_HEADERS=$("$READELF" -lW "$BIN")
+          DYNAMIC_SECTION=$("$READELF" -d "$BIN")
+
+          grep -Eq 'Class:[[:space:]]+ELF64' <<<"$ELF_HEADER"
+          grep -Eq 'Machine:[[:space:]]+AArch64' <<<"$ELF_HEADER"
+          grep -Eq 'Type:[[:space:]]+DYN' <<<"$ELF_HEADER"
+          grep -Fq '/system/bin/linker64' <<<"$PROGRAM_HEADERS"
 
           while read -r ALIGN; do
             VALUE=$((ALIGN))
@@ -129,17 +135,19 @@ jobs:
               echo "::error::ELF LOAD segment is not 16 KiB aligned: $ALIGN"
               exit 1
             fi
-          done < <("$READELF" -lW "$BIN" | awk '$1 == "LOAD" { print $NF }')
+          done < <(awk '$1 == "LOAD" { print $NF }' <<<"$PROGRAM_HEADERS")
 
-          if "$READELF" -d "$BIN" | grep -Fq 'libc++_shared.so'; then
+          if grep -Fq 'libc++_shared.so' <<<"$DYNAMIC_SECTION"; then
             echo "::error::Unexpected dependency on libc++_shared.so"
             exit 1
           fi
 
-          if "$OBJDUMP" -d "$BIN" | grep -Eiq '[[:space:]](sdot|udot)[[:space:]]'; then
+          "$OBJDUMP" -d "$BIN" > disassembly.txt
+          if grep -Eiq '[[:space:]](sdot|udot)[[:space:]]' disassembly.txt; then
             echo "::error::DotProd instruction found in the baseline ARM64 build"
             exit 1
           fi
+          rm -f disassembly.txt
 
           file "$BIN"
           "$READELF" -lW "$BIN"
